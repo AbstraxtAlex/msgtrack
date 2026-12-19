@@ -24,12 +24,28 @@ let isSyncing = false;
 let lastSyncAt: Date | null = null;
 let lastSyncCount = 0;
 let lastCleanupDate: string | null = null;
+let lastAttemptAt: Date | null = null;
+let lastError: string | null = null;
+let currentRun = 0;
+let syncStartedAt = 0;
+
+const FETCH_TIMEOUT_MS = Number(process.env.SYNC_FETCH_TIMEOUT_MS || 30000); // one page request
+const MEDIA_TIMEOUT_MS = Number(process.env.SYNC_MEDIA_TIMEOUT_MS || 60000); // one photo/video download
+const STALE_SYNC_MS = 20 * 60 * 1000; // a sync "in progress" for longer than this is treated as stuck
+const MAX_PAGES = 50;
+
+/** fetch that can never hang: the signal also covers reading the response body. */
+function fetchWithTimeout(url: string, init: any, ms: number) {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(ms) });
+}
 
 export function getSyncStatus() {
   return {
     isRunning: syncInterval !== null,
     isSyncing,
     lastSyncAt,
+    lastAttemptAt,
+    lastError,
     lastCleanupDate,
     technicianCount: lastSyncCount,
     syncUrl: process.env.SYNC_URL || 'https://tt.021.lol',
@@ -39,13 +55,19 @@ export function getSyncStatus() {
 }
 
 export async function syncNow(): Promise<{ success: boolean; count: number; error?: string }> {
-  if (isSyncing) return { success: false, count: 0, error: 'Sync already in progress' };
+  if (isSyncing) {
+    if (Date.now() - syncStartedAt < STALE_SYNC_MS) return { success: false, count: 0, error: 'Sync already in progress' };
+    console.warn('Previous sync has been running for over 20 minutes and looks stuck; starting a new one');
+  }
 
+  const runId = ++currentRun;
   isSyncing = true;
+  syncStartedAt = Date.now();
+  lastAttemptAt = new Date();
   try {
     const baseUrl = process.env.SYNC_URL || 'https://tt.021.lol';
     const technicians = await fetchAndParse(baseUrl);
-    if (!technicians) return { success: false, count: 0, error: 'Failed to fetch or parse remote data' };
+    if (!technicians || technicians.length === 0) throw new Error('No technicians fetched; keeping existing data');
 
     const today = new Date().toISOString().slice(0, 10);
     if (lastCleanupDate !== today) {
@@ -191,12 +213,14 @@ export async function syncNow(): Promise<{ success: boolean; count: number; erro
 
     lastSyncAt = new Date();
     lastSyncCount = count;
+    lastError = null;
     return { success: true, count };
   } catch (error: any) {
-    console.error('Sync error:', error.message);
-    return { success: false, count: 0, error: error.message };
+    lastError = error?.message || String(error);
+    console.error('Sync error:', lastError);
+    return { success: false, count: 0, error: lastError || undefined };
   } finally {
-    isSyncing = false;
+    if (runId === currentRun) isSyncing = false; // an old stuck run must not clear a newer run's flag
   }
 }
 
@@ -207,14 +231,14 @@ async function fetchAndParse(baseUrl: string): Promise<RemoteTechnician[] | null
     let hasMore = true;
     const seen = new Set<number>();
 
-    while (hasMore) {
-      const res = await fetch(`${baseUrl}/?chan=ALL&page=${page}`, {
+    while (hasMore && page <= MAX_PAGES) {
+      const res = await fetchWithTimeout(`${baseUrl}/?chan=ALL&page=${page}`, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
           'Accept': 'text/html,application/xhtml+xml',
         },
-      });
-      if (!res.ok) break;
+      }, FETCH_TIMEOUT_MS);
+      if (!res.ok) throw new Error(`Remote returned HTTP ${res.status} for page ${page} (${baseUrl})`);
 
       const html = await res.text();
       const $ = cheerio.load(html);
@@ -249,10 +273,14 @@ async function fetchAndParse(baseUrl: string): Promise<RemoteTechnician[] | null
       else page++;
     }
 
+    if (results.length === 0) {
+      throw new Error('Remote page contained no technicians (blocked, challenge page or empty); existing data kept');
+    }
     return results;
   } catch (error: any) {
-    console.error('Fetch error:', error.message);
-    return null;
+    const reason = error?.name === 'TimeoutError' ? `request timed out after ${FETCH_TIMEOUT_MS}ms` : error?.message;
+    console.error('Fetch error:', reason);
+    throw new Error(reason);
   }
 }
 
@@ -274,9 +302,9 @@ async function syncMedia(techId: number, remote: RemoteTechnician, baseUrl: stri
 
     try {
       const fileUrl = `${baseUrl}/${remotePath}`;
-      const response = await fetch(fileUrl, {
+      const response = await fetchWithTimeout(fileUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-      });
+      }, MEDIA_TIMEOUT_MS);
       if (!response.ok) continue;
 
       const contentType = response.headers.get('content-type') || '';
@@ -344,14 +372,9 @@ function scheduleNextSync() {
   const delay = msUntilNextRun();
   nextSyncAt = new Date(Date.now() + delay);
   console.log(`Next sync: ${nextSyncAt.toISOString()} (${describeSchedule()})`);
-  syncInterval = setTimeout(async () => {
-    try {
-      await syncNow();
-    } catch (error: any) {
-      console.error('Scheduled sync error:', error?.message);
-    } finally {
-      scheduleNextSync();
-    }
+  syncInterval = setTimeout(() => {
+    scheduleNextSync(); // arm the next day's run first, so a slow or failing sync can never stop the schedule
+    syncNow().catch((error: any) => console.error('Scheduled sync error:', error?.message));
   }, delay);
 }
 
